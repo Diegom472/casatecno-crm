@@ -1156,6 +1156,28 @@ textarea.form-input{resize:vertical;min-height:60px;}
           </div>
         </div>
 
+        <hr class="divider" style="margin:16px 0;">
+
+        <!-- BACKUP AUTOMÁTICO LOCAL -->
+        <div style="background:var(--bg3);border:1px solid var(--green,#27ae60);border-radius:var(--radius);padding:14px;">
+          <div style="font-weight:700;font-size:14px;margin-bottom:4px;">💾 Backup automático local</div>
+          <div style="font-size:12px;color:var(--text3);margin-bottom:10px;">Guarda un respaldo completo en una carpeta de esta computadora <strong>al abrir y al cerrar</strong> el sistema. Cada backup es un archivo nuevo con fecha y hora (no sobreescribe). Elegí la carpeta una vez por computadora.</div>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px;">
+            <label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer;">
+              <input type="checkbox" id="backup-auto-activo" onchange="toggleBackupAuto()"> Activar backup automático
+            </label>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <button class="btn btn-secondary btn-sm" onclick="elegirCarpetaBackup()">📁 Elegir carpeta</button>
+            <button class="btn btn-secondary btn-sm" onclick="hacerBackupLocal('manual')">💾 Backup ahora</button>
+            <span id="backup-local-status" style="font-size:12px;color:var(--text3);">Carpeta: (ninguna)</span>
+          </div>
+          <div style="font-size:11px;color:var(--text3);margin-top:8px;">Prefijo del nombre de archivo:
+            <input class="form-input" id="backup-prefijo" type="text" value="casatecno-backup" style="display:inline-block;width:auto;padding:4px 8px;font-size:12px;" onchange="guardarConfigBackup()">
+          </div>
+          <div id="backup-fsapi-aviso" style="font-size:11px;color:var(--accent);margin-top:6px;display:none;">⚠️ Este navegador no permite elegir carpeta (ej. celular). Los backups se descargarán a la carpeta de Descargas.</div>
+        </div>
+
       </div>
     </div>
 
@@ -1303,6 +1325,7 @@ textarea.form-input{resize:vertical;min-height:60px;}
    <button class="btn btn-success" onclick="guardarCompra(false)">💾 Guardar</button>
    <button class="btn btn-primary" onclick="guardarCompra(true)">🖨️ Guardar e Imprimir</button>
    <button class="btn btn-secondary" onclick="guardarBorradorYCerrar('compra')">📝 Guardar como borrador</button>
+   <button class="btn btn-ghost" onclick="cancelarNota('modal-compra')">✖️ Cancelar</button>
   </div>
  </div>
 </div>
@@ -1460,6 +1483,7 @@ textarea.form-input{resize:vertical;min-height:60px;}
    <button class="btn btn-success" onclick="guardarServicio(false)">💾 Guardar</button>
    <button class="btn btn-primary" onclick="guardarServicio(true)">🖨️ Guardar e Imprimir</button>
    <button class="btn btn-secondary" onclick="guardarBorradorYCerrar('serv')">📝 Guardar como borrador</button>
+   <button class="btn btn-ghost" onclick="cancelarNota('modal-servicio')">✖️ Cancelar</button>
   </div>
  </div>
 </div>
@@ -1992,6 +2016,62 @@ function guardarNuevaPass(){
 let db = null;
 const FB_DOC = 'casatecno/datos';
 
+// ══════════════════════════════════════════════════════════════
+//  MERGE INTELIGENTE DE SINCRONIZACIÓN (anti-borrado)
+//  Nunca reemplaza un array completo: fusiona por id conservando
+//  la versión más reciente/completa. Así una PC con menos datos
+//  NUNCA puede borrar los datos de las demás.
+// ══════════════════════════════════════════════════════════════
+function mergeArraysById(local, remoto){
+  local = Array.isArray(local) ? local : [];
+  remoto = Array.isArray(remoto) ? remoto : [];
+  const map = new Map();
+  // Primero los locales
+  for(const it of local){ if(it && it.id!=null) map.set(it.id, it); else if(it) map.set(JSON.stringify(it), it); }
+  // Luego los remotos: si no existe, se agrega; si existe, se queda el que tenga timestamp/fecha más reciente
+  for(const it of remoto){
+    if(!it) continue;
+    const key = it.id!=null ? it.id : JSON.stringify(it);
+    if(!map.has(key)){ map.set(key, it); continue; }
+    // Ya existe: elegir el "mejor" (más reciente). Usamos timestamp si hay, sino se queda el local.
+    const prev = map.get(key);
+    const tPrev = tsDe(prev), tNew = tsDe(it);
+    if(tNew > tPrev) map.set(key, it);
+  }
+  return Array.from(map.values());
+}
+function tsDe(ev){
+  // Intenta sacar un número de orden temporal del evento/cliente
+  if(!ev) return 0;
+  if(ev._mergeTs) return ev._mergeTs;
+  // id tipo NP1798465365534 / C1798465504243 -> el número es epoch ms
+  if(typeof ev.id==='string'){
+    const m = ev.id.match(/(\d{10,})/);
+    if(m) return parseInt(m[1]);
+  }
+  return 0;
+}
+
+// Fusiona el documento remoto de Firebase dentro de S sin pisar nada
+function aplicarRemotoConMerge(data){
+  try{
+    if(data.clientes)       S.clientes       = mergeArraysById(S.clientes, JSON.parse(data.clientes));
+    if(data.eventos)        S.eventos        = mergeArraysById(S.eventos, JSON.parse(data.eventos));
+    if(data.calificaciones) S.calificaciones = mergeArraysById(S.calificaciones, JSON.parse(data.calificaciones));
+    if(data.userEvents)     S.userEvents     = mergeArraysById(S.userEvents, JSON.parse(data.userEvents));
+    // Preservar los campos crmw_ (del CRM de WhatsApp) tal como vienen, sin tocarlos
+    Object.keys(data).forEach(k=>{
+      if(k.startsWith('crmw_') && !(k in S)){ try{ S[k]=JSON.parse(data[k]); }catch(e){ S[k]=data[k]; } }
+    });
+    if(data.config){
+      const cfg2 = JSON.parse(data.config);
+      // No pisar datos de sesión ni la config de Firebase local
+      const keep = { currentUser:S.currentUser, darkMode:S.darkMode, compraItemN:S.compraItemN, servItemN:S.servItemN, firebaseConfig:S.firebaseConfig, backupDirName:S.backupDirName };
+      Object.assign(S, cfg2, keep);
+    }
+  }catch(e){ console.error('merge error:', e); }
+}
+
 function initFirebase(){
   const cfg = S.firebaseConfig;
   if(!cfg?.apiKey || !cfg?.projectId) return false;
@@ -2013,22 +2093,17 @@ function initFirebase(){
       if(modalAbierto) return;
       const data = doc.data();
       try{
-        if(data.clientes)       S.clientes       = JSON.parse(data.clientes);
-        if(data.eventos)        S.eventos        = JSON.parse(data.eventos);
-        if(data.calificaciones) S.calificaciones = JSON.parse(data.calificaciones);
-        if(data.userEvents)     S.userEvents     = JSON.parse(data.userEvents);
-        if(data.config){
-          const cfg2 = JSON.parse(data.config);
-          // Don't overwrite session-specific data
-          const keep = { currentUser:S.currentUser, darkMode:S.darkMode, compraItemN:S.compraItemN, servItemN:S.servItemN };
-          Object.assign(S, cfg2, keep);
-        }
+        const antesCli = (S.clientes||[]).length, antesEv = (S.eventos||[]).length;
+        // MERGE en vez de reemplazar: nunca borra datos locales
+        aplicarRemotoConMerge(data);
         localStorage.setItem('ct_crm_v2', JSON.stringify(S));
-        // Refresh visible data silently
-        if(S.currentClienteId){
-          const c = S.clientes.find(x=>x.id===S.currentClienteId);
-          if(c){ renderHistorial(); renderComprobantes(); }
+        // Si el merge sumó datos nuevos que vinieron de otra PC, los re-subimos
+        // para que la nube también quede completa (reconciliación bidireccional).
+        if((S.clientes||[]).length>antesCli || (S.eventos||[]).length>antesEv){
+          guardarEnFirebaseSilencioso();
         }
+        renderHistorial(); renderComprobantes();
+        if(typeof renderBorradoresSinCliente==='function') renderBorradoresSinCliente();
       } catch(e){ console.error('Firestore sync error:', e); }
     }, err=>console.error('Firestore listener error:', err));
     console.log('✅ Firebase conectado y escuchando cambios en tiempo real');
@@ -2036,42 +2111,63 @@ function initFirebase(){
   } catch(e){ console.error('Firebase init error:', e); return false; }
 }
 
-// Save: localStorage always + Firestore if connected
+// Construye el payload de config para Firebase
+function _buildConfigPayload(){
+  return JSON.stringify({
+    predefinidos:   S.predefinidos,
+    negocio:        S.negocio,
+    logo:           S.logo,
+    adminUser:      S.adminUser,
+    adminPass:      S.adminPass,
+    adminPerfil:    S.adminPerfil||{},
+    users:          S.users,
+    driveUrl:       S.driveUrl,
+    driveHist:      S.driveHist,
+    driveLabel:     S.driveLabel,
+    sucursales:     S.sucursales||[],
+    metaConfig:     S.metaConfig||{},
+    stock:          S.stock||[],
+    stockApiUrl:    S.stockApiUrl||'',
+    notificaciones: S.notificaciones,
+    firebaseConfig: S.firebaseConfig,
+    emailjsPublicKey:  S.emailjsPublicKey,
+    emailjsServiceId:  S.emailjsServiceId,
+    emailjsTemplateId: S.emailjsTemplateId,
+    darkMode:       S.darkMode,
+  });
+}
+
+// Sube a Firebase SIN volver a leer (uso interno tras un merge ya hecho)
+function guardarEnFirebaseSilencioso(){
+  if(!db) return;
+  const payload = {
+    clientes:       JSON.stringify(S.clientes),
+    eventos:        JSON.stringify(S.eventos),
+    calificaciones: JSON.stringify(S.calificaciones),
+    userEvents:     JSON.stringify(S.userEvents||[]),
+    config:         _buildConfigPayload(),
+  };
+  db.doc(FB_DOC).set(payload, {merge:true}).catch(e=>console.error('Firestore save error:', e));
+}
+
+// Save: localStorage always + Firestore con MERGE previo (nunca pisa la nube)
 function saveS(){
   try{ localStorage.setItem('ct_crm_v2', JSON.stringify(S)); } catch(e){}
   try{ sessionStorage.setItem('ct_crm_v2', JSON.stringify(S)); } catch(e){}
   if(db){
-    // Split into smaller chunks to avoid Firestore 1MB limit
-    const payload = {
-      clientes:       JSON.stringify(S.clientes),
-      eventos:        JSON.stringify(S.eventos),
-      calificaciones: JSON.stringify(S.calificaciones),
-      userEvents:     JSON.stringify(S.userEvents||[]),
-      config: JSON.stringify({
-        predefinidos:   S.predefinidos,
-        negocio:        S.negocio,
-        logo:           S.logo,
-        adminUser:      S.adminUser,
-        adminPass:      S.adminPass,
-        adminPerfil:    S.adminPerfil||{},
-        users:          S.users,
-        driveUrl:       S.driveUrl,
-        driveHist:      S.driveHist,
-        driveLabel:     S.driveLabel,
-        sucursales:     S.sucursales||[],
-        metaConfig:     S.metaConfig||{},
-        stock:          S.stock||[],
-        stockApiUrl:    S.stockApiUrl||'',
-        notificaciones: S.notificaciones,
-        firebaseConfig: S.firebaseConfig,
-        emailjsPublicKey:  S.emailjsPublicKey,
-        emailjsServiceId:  S.emailjsServiceId,
-        emailjsTemplateId: S.emailjsTemplateId,
-        darkMode:       S.darkMode,
-      })
-    };
-    db.doc(FB_DOC).set(payload, {merge:true})
-      .catch(e=>console.error('Firestore save error:', e));
+    // ANTES de subir, leemos lo que hay en la nube y lo fusionamos con lo local.
+    // Así, si otra PC subió algo entre medio, no lo pisamos: se combina.
+    db.doc(FB_DOC).get().then(doc=>{
+      if(doc.exists){
+        try{ aplicarRemotoConMerge(doc.data()); localStorage.setItem('ct_crm_v2', JSON.stringify(S)); }
+        catch(e){ console.error('merge previo error:', e); }
+      }
+      guardarEnFirebaseSilencioso();
+    }).catch(e=>{
+      // Si la lectura falla, igual guardamos (mejor que perder el cambio)
+      console.error('lectura previa Firestore falló, guardo igual:', e);
+      guardarEnFirebaseSilencioso();
+    });
   }
 }
 
@@ -2087,22 +2183,19 @@ async function loadS(){
   if(!initFirebase()) return;
 
   try {
+    const localCli = (S.clientes||[]).length, localEv = (S.eventos||[]).length;
     const doc = await db.doc(FB_DOC).get();
     if(doc.exists){
-      const data = doc.data();
-      if(data.clientes)       S.clientes       = JSON.parse(data.clientes);
-      if(data.eventos)        S.eventos        = JSON.parse(data.eventos);
-      if(data.calificaciones) S.calificaciones = JSON.parse(data.calificaciones);
-      if(data.userEvents)     S.userEvents     = JSON.parse(data.userEvents);
-      if(data.config){
-        const cfg = JSON.parse(data.config);
-        Object.assign(S, cfg);
-      }
-      // Update localStorage with cloud data
+      // MERGE: fusiona la nube con lo local SIN pisar. Si esta PC tiene más
+      // datos que la nube, el merge los conserva; si la nube tiene más, los baja.
+      aplicarRemotoConMerge(doc.data());
       localStorage.setItem('ct_crm_v2', JSON.stringify(S));
-      console.log('✅ Datos cargados desde Firebase');
+      const finalCli=(S.clientes||[]).length, finalEv=(S.eventos||[]).length;
+      console.log(`✅ Datos fusionados con Firebase (local ${localCli}c/${localEv}e + nube → ${finalCli}c/${finalEv}e)`);
+      // Si el merge dejó MÁS datos que los que había en la nube, re-subimos para
+      // que la nube quede completa (reconciliación: nunca se pierde nada).
+      saveS();
     } else {
-      // First time — push local data to Firebase
       console.log('Firebase vacío — subiendo datos locales...');
       saveS();
     }
@@ -2197,6 +2290,10 @@ function initApp(){
   if(!S.notificaciones) S.notificaciones={};
   if(!S.userEvents) S.userEvents=[];
   limpiarFicha();
+  if(typeof renderBorradoresSinCliente==='function') renderBorradoresSinCliente();
+  refrescarEstadoBackup();
+  // Backup automático al abrir (si está activado)
+  setTimeout(()=>{ try{ backupAlAbrir(); }catch(e){} }, 2000);
   // Actualizar stock desde e-commerce al iniciar (silencioso)
   if(S.stockApiUrl){ setTimeout(()=>actualizarListadoStock(true), 1500); }
 }
@@ -5000,6 +5097,121 @@ function exportarDatos(){
   showToast('✅ Backup descargado correctamente');
 }
 
+// ══════════════════════════════════════════════════════════════
+//  BACKUP AUTOMÁTICO LOCAL (carpeta elegida, archivo nuevo c/fecha+hora)
+// ══════════════════════════════════════════════════════════════
+let _backupDirHandle = null;  // handle de la carpeta (File System Access API)
+const _FSAPI = ('showDirectoryPicker' in window);
+
+// --- Persistir el handle de carpeta en IndexedDB (localStorage no guarda handles) ---
+function _idbBackup(modo, valor){
+  return new Promise((resolve)=>{
+    const req = indexedDB.open('ct_backup_db', 1);
+    req.onupgradeneeded = ()=>{ req.result.createObjectStore('handles'); };
+    req.onsuccess = ()=>{
+      const db2 = req.result;
+      const tx = db2.transaction('handles', modo==='get'?'readonly':'readwrite');
+      const store = tx.objectStore('handles');
+      if(modo==='get'){ const g=store.get('dir'); g.onsuccess=()=>resolve(g.result||null); g.onerror=()=>resolve(null); }
+      else { store.put(valor,'dir'); tx.oncomplete=()=>resolve(true); }
+    };
+    req.onerror = ()=>resolve(null);
+  });
+}
+
+async function elegirCarpetaBackup(){
+  if(!_FSAPI){
+    showToast('Este navegador no permite elegir carpeta. Se usará Descargas.','info');
+    S.backupAutoActivo = true; S.backupUsaDescarga = true; saveS(); refrescarEstadoBackup();
+    return;
+  }
+  try{
+    const handle = await window.showDirectoryPicker({mode:'readwrite'});
+    _backupDirHandle = handle;
+    await _idbBackup('set', handle);
+    S.backupDirName = handle.name;
+    S.backupUsaDescarga = false;
+    saveS();
+    showToast('📁 Carpeta de backup: '+handle.name);
+    refrescarEstadoBackup();
+  }catch(e){ if(e.name!=='AbortError') console.error('elegirCarpeta:',e); }
+}
+
+async function _verificarPermisoCarpeta(handle){
+  if(!handle) return false;
+  const opts={mode:'readwrite'};
+  if((await handle.queryPermission(opts))==='granted') return true;
+  if((await handle.requestPermission(opts))==='granted') return true;
+  return false;
+}
+
+async function hacerBackupLocal(motivo){
+  if(!S.backupAutoActivo && motivo!=='manual') return;
+  const prefijo = (document.getElementById('backup-prefijo')?.value || S.backupPrefijo || 'casatecno-backup').trim();
+  const now = new Date();
+  const p = n=>String(n).padStart(2,'0');
+  const sello = `${now.getFullYear()}-${p(now.getMonth()+1)}-${p(now.getDate())}_${p(now.getHours())}-${p(now.getMinutes())}-${p(now.getSeconds())}`;
+  const sufijo = motivo==='abrir'?'_abrir':(motivo==='cerrar'?'_cerrar':'');
+  const nombre = `${prefijo}_${sello}${sufijo}.json`;
+  const contenido = JSON.stringify(S, null, 2);
+
+  // Vía 1: carpeta elegida (File System Access)
+  if(_FSAPI && !S.backupUsaDescarga){
+    try{
+      if(!_backupDirHandle){ _backupDirHandle = await _idbBackup('get'); }
+      if(_backupDirHandle && await _verificarPermisoCarpeta(_backupDirHandle)){
+        const fh = await _backupDirHandle.getFileHandle(nombre, {create:true});
+        const w = await fh.createWritable();
+        await w.write(contenido); await w.close();
+        if(motivo==='manual') showToast('💾 Backup guardado en '+(S.backupDirName||'carpeta'));
+        return true;
+      }
+    }catch(e){ console.error('backup carpeta falló, uso descarga:', e); }
+  }
+  // Vía 2: descarga (fallback / celular)
+  try{
+    const blob=new Blob([contenido],{type:'application/json'});
+    const a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download=nombre;
+    document.body.appendChild(a); a.click(); document.body.removeChild(a); URL.revokeObjectURL(a.href);
+    if(motivo==='manual') showToast('💾 Backup descargado');
+    return true;
+  }catch(e){ console.error('backup descarga falló:', e); return false; }
+}
+
+function toggleBackupAuto(){
+  S.backupAutoActivo = document.getElementById('backup-auto-activo').checked;
+  saveS(); refrescarEstadoBackup();
+  if(S.backupAutoActivo) showToast('✅ Backup automático activado');
+}
+function guardarConfigBackup(){
+  S.backupPrefijo = document.getElementById('backup-prefijo').value.trim() || 'casatecno-backup';
+  saveS();
+}
+function refrescarEstadoBackup(){
+  const st=document.getElementById('backup-local-status');
+  const chk=document.getElementById('backup-auto-activo');
+  const aviso=document.getElementById('backup-fsapi-aviso');
+  const pref=document.getElementById('backup-prefijo');
+  if(chk) chk.checked = !!S.backupAutoActivo;
+  if(pref && S.backupPrefijo) pref.value = S.backupPrefijo;
+  if(aviso) aviso.style.display = _FSAPI ? 'none' : 'block';
+  if(st){
+    if(S.backupUsaDescarga || !_FSAPI) st.textContent = 'Destino: carpeta de Descargas';
+    else st.textContent = 'Carpeta: ' + (S.backupDirName || '(ninguna — tocá "Elegir carpeta")');
+  }
+}
+
+// Dispara backup al abrir (una vez al cargar) y al cerrar
+let _backupAbrirHecho=false;
+async function backupAlAbrir(){
+  if(_backupAbrirHecho) return; _backupAbrirHecho=true;
+  if(S.backupAutoActivo){
+    // recuperar handle guardado
+    if(_FSAPI && !_backupDirHandle){ try{ _backupDirHandle=await _idbBackup('get'); }catch(e){} }
+    hacerBackupLocal('abrir');
+  }
+}
+
 function importarDatos(event){
   const file = event.target.files[0];
   if(!file){ return; }
@@ -5397,6 +5609,13 @@ function guardarBorradorYCerrar(prefix){
   if(ev){ closeModal(prefix==='compra'?'modal-compra':'modal-servicio'); }
 }
 
+// Cierra la nota SIN guardar ningún cambio
+function cancelarNota(modalId){
+  const m = document.getElementById(modalId);
+  if(m){ m.removeAttribute('data-editing'); m.removeAttribute('data-draft'); }
+  closeModal(modalId);
+}
+
 // ══════════════════════════════════════════════
 //  BORRADORES SIN CLIENTE
 // ══════════════════════════════════════════════
@@ -5434,6 +5653,7 @@ function renderListaBorradoresSinCliente(){
       <div style="font-size:11px;color:var(--text3);margin:3px 0 8px;">${e.fecha}${e.timestamp?' '+e.timestamp:''} · Total: ${total} · ID: ${e.id}</div>
       <div style="display:flex;gap:6px;flex-wrap:wrap;">
         <button class="btn btn-primary btn-sm" onclick="retomarBorrador('${e.id}')">✏️ Retomar</button>
+        <button class="btn btn-secondary btn-sm" onclick="duplicarBorrador('${e.id}')">📋 Duplicar</button>
         <button class="btn btn-secondary btn-sm" onclick="imprimirBorrador('${e.id}')">🖨️ Imprimir</button>
         ${asignar}
         <button class="btn btn-ghost btn-sm" onclick="eliminarBorradorSC('${e.id}')">🗑️</button>
@@ -5465,6 +5685,21 @@ function eliminarBorradorSC(id){
   S.eventos=S.eventos.filter(e=>e.id!==id);
   saveS(); renderHistorial(); renderComprobantes(); renderBorradoresSinCliente(); renderListaBorradoresSinCliente();
   showToast('Borrador eliminado');
+}
+// Duplica un borrador como una copia nueva (conserva el original)
+function duplicarBorrador(id){
+  const ev=S.eventos.find(e=>e.id===id); if(!ev){ showToast('Borrador no encontrado','error'); return; }
+  const nuevoId=(ev.tipo==='COMPRA'?'NP':'SV')+Date.now();
+  const copia=JSON.parse(JSON.stringify(ev));  // copia profunda
+  copia.id=nuevoId;
+  if(copia.data) copia.data.id=nuevoId;
+  copia.esBorrador=true;
+  copia.fecha=hoy(); copia.timestamp=ahoraTimestamp();
+  delete copia.editadoPor; delete copia.esEdicionDe;
+  copia.nombre=(copia.nombre||'Borrador')+' (copia)';
+  S.eventos.push(copia);
+  saveS(); renderBorradoresSinCliente(); renderListaBorradoresSinCliente();
+  showToast('📋 Borrador duplicado');
 }
 function imprimirBorrador(id){
   const ev=S.eventos.find(e=>e.id===id); if(!ev){ showToast('Borrador no encontrado','error'); return; }
@@ -6841,6 +7076,21 @@ document.addEventListener('DOMContentLoaded', async ()=>{
       }
     });
   }
+
+  // ── Backup automático AL CERRAR ──
+  // Usamos visibilitychange (cuando la pestaña se oculta/cierra) que sí permite
+  // completar el guardado async, a diferencia de beforeunload.
+  let _backupCierreTs = 0;
+  document.addEventListener('visibilitychange', ()=>{
+    if(document.visibilityState==='hidden' && S.backupAutoActivo){
+      const ahora=Date.now();
+      // evitar duplicar si se oculta/muestra rápido (máx 1 cada 2 min)
+      if(ahora-_backupCierreTs > 120000){
+        _backupCierreTs=ahora;
+        try{ hacerBackupLocal('cerrar'); }catch(e){}
+      }
+    }
+  });
 });
 </script>
 </body>
