@@ -3576,7 +3576,15 @@ function mostrarSugerenciasProducto(rowId, prefix){
   const dropdown = document.createElement('div');
   dropdown.className = 'producto-sugerencias';
   dropdown.id = 'sugerencias-'+rowId;
-  dropdown.style.cssText = 'position:absolute;top:100%;left:0;right:0;background:var(--bg2);border:1px solid var(--accent);border-radius:var(--radius);z-index:100;max-height:200px;overflow-y:auto;box-shadow:0 4px 12px rgba(0,0,0,0.3);';
+  // Decidir si abre hacia arriba o hacia abajo según el espacio disponible
+  const rect = descInput.getBoundingClientRect();
+  const espacioAbajo = window.innerHeight - rect.bottom;
+  const espacioArriba = rect.top;
+  const abrirArriba = espacioAbajo < 230 && espacioArriba > espacioAbajo;
+  const posCss = abrirArriba
+    ? 'bottom:100%;top:auto;margin-bottom:2px;'
+    : 'top:100%;bottom:auto;margin-top:2px;';
+  dropdown.style.cssText = 'position:absolute;'+posCss+'left:0;right:0;background:var(--bg2);border:1px solid var(--accent);border-radius:var(--radius);z-index:300;max-height:220px;overflow-y:auto;box-shadow:0 4px 16px rgba(0,0,0,0.4);';
   dropdown.innerHTML = resultados.map((p,i)=>`
     <div class="sugerencia-item" data-idx="${i}" data-id="${p.id}"
       style="padding:8px 12px;cursor:pointer;font-size:13px;border-bottom:1px solid var(--border);"
@@ -5137,11 +5145,20 @@ async function elegirCarpetaBackup(){
   }catch(e){ if(e.name!=='AbortError') console.error('elegirCarpeta:',e); }
 }
 
-async function _verificarPermisoCarpeta(handle){
+// Solo CONSULTA el permiso (nunca muestra prompt). Para escrituras automáticas.
+async function _permisoYaConcedido(handle){
+  if(!handle) return false;
+  try{ return (await handle.queryPermission({mode:'readwrite'}))==='granted'; }
+  catch(e){ return false; }
+}
+// PIDE el permiso (puede mostrar prompt). Solo se llama 1 vez, al abrir o al elegir carpeta.
+async function _pedirPermisoCarpeta(handle){
   if(!handle) return false;
   const opts={mode:'readwrite'};
-  if((await handle.queryPermission(opts))==='granted') return true;
-  if((await handle.requestPermission(opts))==='granted') return true;
+  try{
+    if((await handle.queryPermission(opts))==='granted') return true;
+    if((await handle.requestPermission(opts))==='granted') return true;
+  }catch(e){}
   return false;
 }
 
@@ -5155,11 +5172,14 @@ async function hacerBackupLocal(motivo){
   const nombre = `${prefijo}_${sello}${sufijo}.json`;
   const contenido = JSON.stringify(S, null, 2);
 
-  // Vía 1: carpeta elegida (File System Access)
+  // Vía 1: carpeta elegida (File System Access) — SIN prompt (silencioso)
   if(_FSAPI && !S.backupUsaDescarga){
     try{
       if(!_backupDirHandle){ _backupDirHandle = await _idbBackup('get'); }
-      if(_backupDirHandle && await _verificarPermisoCarpeta(_backupDirHandle)){
+      // Para backup MANUAL sí podemos pedir permiso si falta; para automático, NO.
+      let permiso = await _permisoYaConcedido(_backupDirHandle);
+      if(!permiso && motivo==='manual'){ permiso = await _pedirPermisoCarpeta(_backupDirHandle); }
+      if(_backupDirHandle && permiso){
         const fh = await _backupDirHandle.getFileHandle(nombre, {create:true});
         const w = await fh.createWritable();
         await w.write(contenido); await w.close();
@@ -5167,6 +5187,12 @@ async function hacerBackupLocal(motivo){
         return true;
       }
     }catch(e){ console.error('backup carpeta falló, uso descarga:', e); }
+  }
+  // Si llegamos acá en un backup automático sin permiso, NO descargamos (evita
+  // el prompt de "guardar como"). Reintentamos permiso en el próximo arranque.
+  if(motivo!=='manual' && _FSAPI && !S.backupUsaDescarga){
+    console.log('Backup automático pospuesto: falta permiso de carpeta (se pedirá al abrir).');
+    return false;
   }
   // Vía 2: descarga (fallback / celular)
   try{
@@ -5201,15 +5227,20 @@ function refrescarEstadoBackup(){
   }
 }
 
-// Dispara backup al abrir (una vez al cargar) y al cerrar
+// Dispara backup al abrir (una vez al cargar). Acá SÍ pedimos permiso de carpeta
+// una sola vez, para que después los backups automáticos (abrir/cerrar) sean silenciosos.
 let _backupAbrirHecho=false;
 async function backupAlAbrir(){
   if(_backupAbrirHecho) return; _backupAbrirHecho=true;
-  if(S.backupAutoActivo){
-    // recuperar handle guardado
-    if(_FSAPI && !_backupDirHandle){ try{ _backupDirHandle=await _idbBackup('get'); }catch(e){} }
-    hacerBackupLocal('abrir');
+  if(!S.backupAutoActivo) return;
+  if(_FSAPI && !S.backupUsaDescarga){
+    if(!_backupDirHandle){ try{ _backupDirHandle=await _idbBackup('get'); }catch(e){} }
+    if(_backupDirHandle){
+      // Pedir permiso una vez (si el navegador lo requiere tras reiniciar)
+      await _pedirPermisoCarpeta(_backupDirHandle);
+    }
   }
+  hacerBackupLocal('abrir');
 }
 
 function importarDatos(event){
@@ -7078,17 +7109,13 @@ document.addEventListener('DOMContentLoaded', async ()=>{
   }
 
   // ── Backup automático AL CERRAR ──
-  // Usamos visibilitychange (cuando la pestaña se oculta/cierra) que sí permite
-  // completar el guardado async, a diferencia de beforeunload.
-  let _backupCierreTs = 0;
-  document.addEventListener('visibilitychange', ()=>{
-    if(document.visibilityState==='hidden' && S.backupAutoActivo){
-      const ahora=Date.now();
-      // evitar duplicar si se oculta/muestra rápido (máx 1 cada 2 min)
-      if(ahora-_backupCierreTs > 120000){
-        _backupCierreTs=ahora;
-        try{ hacerBackupLocal('cerrar'); }catch(e){}
-      }
+  // pagehide se dispara SOLO al cerrar la pestaña o navegar fuera, NO al cambiar
+  // de pestaña o minimizar. Así el backup de cierre ocurre una sola vez de verdad.
+  let _backupCierreHecho=false;
+  window.addEventListener('pagehide', ()=>{
+    if(S.backupAutoActivo && !_backupCierreHecho){
+      _backupCierreHecho=true;
+      try{ hacerBackupLocal('cerrar'); }catch(e){}
     }
   });
 });
